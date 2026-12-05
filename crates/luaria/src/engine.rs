@@ -1142,34 +1142,39 @@ impl Motor {
     }
 
     /// Busca o proto principal na memória do cliente pela assinatura do código.
+    /// Busca o proto principal na memória do cliente pela assinatura do código.
     /// A assinatura são os primeiros 16 bytes da seção de código do proto principal.
     /// Varre regiões de memória legíveis/escritíveis (heap) procurando a assinatura.
-    /// Aplica a substituição do undump (S) no byte baixo de cada palavra de 32 bits
-    /// para obter a assinatura como ela aparece na memória após o undump.
-    fn assinatura_em_memoria(sig: &[u8]) -> Vec<u8> {
-        let mut out = sig.to_vec();
-        for i in (0..out.len()).step_by(4) {
-            if i < out.len() {
-                out[i] = S[out[i] as usize];
-            }
-        }
-        out
-    }
-
     fn encontrar_proto_por_assinatura(
         &self,
         canonico: &[u8],
         principal: usize,
+        remapeado: &[u8],
         log: &mut Vec<String>,
     ) -> Result<u64, ErroMotor> {
-        // Obtém a assinatura do proto principal (primeiros 16 bytes do código canônico)
+        // Obtém o proto principal (canonico) para validar tamanho e número de filhos
         let p0 = &crate::opcodes::percorrer(canonico).map_err(|e| ErroMotor::Io(e.to_string()))?[principal];
-        let Some(sig_bytes) = canonico.get(p0.codigo.clone()) else {
-            return Err(ErroMotor::Io("main proto code section not found in canonical chunk".into()));
-        };
-        let signature = &sig_bytes[..sig_bytes.len().min(16)];
-        // Transforma para a forma como aparece na memória após o undump (S aplicado no byte baixo de cada palavra)
-        let mem_signature = Self::assinatura_em_memoria(signature);
+        // Obtém o código da seção principal no chunk remapeado (mesmos offsets)
+        let code_start = p0.codigo.start;
+        let code_end = p0.codigo.end;
+        let code_bytes = &remapeado[code_start..code_end];
+        // Constrói a assinatura que aparece na memória após o undump:
+        //   - pega os primeiros 16 bytes (4 palavras) do código da seção principal
+        //   - para cada palavra de 4 bytes, troca o byte baixo pelo S[byte]
+        let mut mem_sig = Vec::new();
+        for i in (0..code_bytes.len()).step_by(4) {
+            if i + 3 >= code_bytes.len() { break; }
+            let word = u32::from_le_bytes([code_bytes[i], code_bytes[i+1], code_bytes[i+2], code_bytes[i+3]]);
+            let low = (word & 0xFF) as usize;
+            let new_low = S[low];
+            let new_word = (word & !0xFF) | (new_low as u32);
+            let bytes = new_word.to_le_bytes();
+            mem_sig.extend_from_slice(&bytes);
+            if mem_sig.len() >= 16 {
+                break;
+            }
+        }
+        let mem_signature = &mem_sig[..mem_sig.len().min(16)];
         log.push(format!("searching for signature (in-memory): {}", hex(&mem_signature)));
 
         // Obtém os mapas de memória do processo
@@ -1197,7 +1202,7 @@ impl Motor {
                 if let Ok(bytes) = self.alvo.bytes(addr, read_size as usize) {
                     // Busca a assinatura (janela deslizante)
                     for i in 0..bytes.len().saturating_sub(mem_signature.len()) {
-                        if bytes.get(i..i + mem_signature.len()) != Some(mem_signature.as_slice()) {
+                        if bytes.get(i..i + mem_signature.len()) != Some(mem_signature) {
                             continue;
                         }
                         let code_addr = addr + i as u64;
@@ -1206,14 +1211,17 @@ impl Motor {
                         // O layout medido do Proto mantém `code` em +0x38.
                         let expected = &crate::opcodes::percorrer(canonico)
                             .map_err(|e| ErroMotor::Io(e.to_string()))?[principal];
-                        let proto_off = 0x38u64;
-                        if code_addr >= proto_off {
-                            let proto_candidate = code_addr - proto_off;
-                            if self.alvo.dentro_do_processo(proto_candidate) {
-                                let sizecode = self.alvo.u32_em(proto_candidate + 0x88).unwrap_or(u32::MAX) as usize;
-                                if sizecode == expected.sizecode {
-                                    log.push(format!("found valid proto at {proto_candidate:#x} (code_off={proto_off:#x})"));
-                                    return Ok(proto_candidate);
+                        // Tenta o offset de `code` dentro do Proto (medido: 0x38).
+                        for proto_off in [0x38u64, 0x28] {
+                            if code_addr >= proto_off {
+                                let proto_candidate = code_addr - proto_off;
+                                if self.alvo.dentro_do_processo(proto_candidate) {
+                                    let sizecode = self.alvo.u32_em(proto_candidate + 0xa8).unwrap_or(u32::MAX) as usize;
+                                    let sizep = self.alvo.u32_em(proto_candidate + 0xa0).unwrap_or(u32::MAX) as usize;
+                                    if sizecode == expected.sizecode && sizep == expected.filhos.len() {
+                                        log.push(format!("found valid proto at {proto_candidate:#x} (code_off={proto_off:#x})"));
+                                        return Ok(proto_candidate);
+                                    }
                                 }
                             }
                         }
@@ -1254,7 +1262,6 @@ impl Motor {
         
         // Tenta obter o proto raiz da closure; o offset do ponteiro proto na LClosure
         // pode variar (depende de nupvalues e layout do build). Tenta múltiplos offsets.
-        let cl_hdr = self.alvo.bytes(cl, 64).unwrap_or_default();
         // Offsets possíveis para o ponteiro proto: 0x20 (padrão), 0x28, 0x30, 0x38, 0x40, 0x48
         let proto_offsets = [0x20u64, 0x28, 0x30, 0x38, 0x40, 0x48];
         let raiz = proto_offsets.iter()
@@ -1267,7 +1274,7 @@ impl Motor {
             })
             .unwrap_or_else(|| {
                 log.push(format!("main proto from closure invalid at standard offsets, searching by signature..."));
-                self.encontrar_proto_por_assinatura(&canonico, principal, log)
+                self.encontrar_proto_por_assinatura(&canonico, principal, self.chunk_remapeado.borrow().as_slice(), log)
                     .unwrap_or_else(|e| {
                         log.push(format!("signature search failed: {e}"));
                         0
