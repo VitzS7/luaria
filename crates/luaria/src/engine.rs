@@ -99,18 +99,18 @@ const MAX_PROFUNDIDADE: usize = 64;
 
 // Endereços medidos por payload; cada um é conferido
 // pelo prólogo antes do uso (`conferir_prologo`), então payload novo falha alto.
-pub(crate) const FN_CORPO_CALL: u64 = 0x66e_8721; // corpo de luaD_call: luaD_precall + luaV_execute
-pub(crate) const FN_PRECALL: u64 = 0x27_31d87; // luaD_precall(L, func, nresults)
-pub(crate) const FN_EXECUTAR: u64 = 0x27_356c3; // luaV_execute(L)
+pub(crate) const FN_CORPO_CALL: u64 = 0x35f_9470; // corpo de luaD_call: luaD_precall + luaV_execute
+pub(crate) const FN_PRECALL: u64 = 0x271_ade2; // luaD_precall(L, func, nresults)
+pub(crate) const FN_EXECUTAR: u64 = 0x271_e810; // luaV_execute(L) (trampolim computado)
 // luau_load(L, nome, dados, tamanho, env): undump + proteção + limpeza; é o
 // caminho que o próprio cliente usa para carregar script.
-pub(crate) const FN_CARREGAR: u64 = 0x273_0b12;
+pub(crate) const FN_CARREGAR: u64 = 0x271_9e6e;
 
 // Tabela de despacho do interpretador: 256 ponteiros para handler, indexada pelo
 // byte de opcode. É preenchida por relocação (o arquivo só tem zeros), então a
 // única leitura confiável é a memória do processo vivo. O índice é embaralhado
 // por build; o conteúdo não.
-pub(crate) const TAB_DESPACHO: u64 = 0x70b_8e20;
+pub(crate) const TAB_DESPACHO: u64 = 0x6e8_c3c0;
 const TAM_TAB_DESPACHO: u64 = 256;
 
 // No `loadsafe` o resultado do verificador de assinatura é comparado com 1 e, se bater, o load morre com "bytecode corrupted". Chunks
@@ -118,7 +118,7 @@ const TAM_TAB_DESPACHO: u64 = 256;
 // roda e recusa qualquer bytecode sem assinatura da Roblox. Como não dá para
 // assinar, trocamos a constante do compare por um valor que o verificador nunca
 // devolve (ele só retorna 0 ou 1) e o undump segue normalmente.
-pub(crate) const SITE_VERIFICACAO: u64 = 0x670_18bd;
+pub(crate) const SITE_VERIFICACAO: u64 = 0x360_87bb;
 const BYTES_VERIFICACAO: [u8; 4] = [0x83, 0xf8, 0x01, 0x75];
 const BYTES_VERIFICACAO_PATCH: [u8; 4] = [0x83, 0xf8, 0x7f, 0x75];
 /// Tamanho a partir do qual o `loadsafe` executa a verificação de assinatura.
@@ -1275,12 +1275,12 @@ impl Motor {
         }
         let insn = self.alvo.u32_em(pc).unwrap_or(0xffff_ffff);
         let op = (insn & 0xff) as u64;
-        let tabela = self.alvo.u64_em(self.alvo.base + 0x70b8e20 + op * 8).unwrap_or(0);
+        let tabela = self.alvo.u64_em(self.alvo.base + TAB_DESPACHO + op * 8).unwrap_or(0);
         log.push(format!("  first instruction {insn:#010x} (op {op}) handler={tabela:#x}"));
         // a tabela de despacho do interpretador tem buracos: opcode fora do mapa
         // deste build cai em handler nulo e o despacho vai para o endereço 0
         let nulos = (0..110u64)
-            .filter(|i| self.alvo.u64_em(self.alvo.base + 0x70b8e20 + i * 8).unwrap_or(0) == 0)
+            .filter(|i| self.alvo.u64_em(self.alvo.base + TAB_DESPACHO + i * 8).unwrap_or(0) == 0)
             .count();
         log.push(format!("  dispatch table: {nulos} of 110 indices without handler"));
     }

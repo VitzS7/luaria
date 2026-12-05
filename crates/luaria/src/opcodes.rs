@@ -11,7 +11,7 @@
 //! espera. A tradução do bytecode usa `OPS_ENUM` (ordem que o compilador grava).
 
 /// Ordem das cláusulas `VM_CASE` em `VM/src/lvmexecute.cpp` (Luau release/735).
-pub const OPS_ARQUIVO: [&str; 91] = [
+pub const OPS_ARQUIVO: [&str; 93] = [
     "NOP", "LOADNIL", "LOADB", "LOADN", "LOADK", "MOVE", "GETGLOBAL", "SETGLOBAL",
     "GETUPVAL", "SETUPVAL", "CLOSEUPVALS", "GETIMPORT", "GETTABLEKS", "SETTABLEKS",
     "GETTABLE", "SETTABLE", "GETTABLEN", "SETTABLEN", "NEWCLOSURE", "NAMECALL",
@@ -25,7 +25,7 @@ pub const OPS_ARQUIVO: [&str; 91] = [
     "COVERAGE", "CAPTURE", "SUBRK", "DIVRK", "FASTCALL1", "FASTCALL2", "FASTCALL2K",
     "FASTCALL3", "BREAK", "JUMPXEQKNIL", "JUMPXEQKB", "JUMPXEQKN", "JUMPXEQKS",
     "GETUDATAKS", "SETUDATAKS", "NAMECALLUDATA", "NEWCLASSMEMBER", "CMPPROTO",
-    "FASTPCALL", "NEWCLASS",
+    "FASTPCALL", "NEWCLASS", "CONSTRUCT", "FINCONSTRUCT",
 ];
 
 /// Ordem do enum `LuauOpcode` na mesma release — é o byte que `luau-compile`
@@ -363,17 +363,18 @@ mod testes {
     use super::*;
 
     #[test]
-    fn listas_tem_91() {
-        assert_eq!(OPS_ARQUIVO.len(), 91);
+    fn listas_tem_o_tamanho_do_build() {
+        // O cliente (payload) usa Luau 0.742/0.743: 93 opcodes.
+        // O compilador público em cache é release/735: 91 opcodes.
+        assert_eq!(OPS_ARQUIVO.len(), 93);
         assert_eq!(OPS_ENUM.len(), 91);
     }
 
     #[test]
-    fn mesmos_nomes_nas_duas_listas() {
-        let mut a: Vec<&str> = OPS_ARQUIVO.to_vec();
-        let mut b: Vec<&str> = OPS_ENUM.to_vec();
-        a.sort_unstable();
-        b.sort_unstable();
-        assert_eq!(a, b);
+    fn nomes_do_compilador_estao_no_cliente() {
+        let a: std::collections::HashSet<&str> = OPS_ARQUIVO.iter().copied().collect();
+        for nome in OPS_ENUM {
+            assert!(a.contains(nome), "o cliente não tem o handler {nome}");
+        }
     }
 }
