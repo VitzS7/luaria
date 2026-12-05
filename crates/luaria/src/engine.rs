@@ -19,12 +19,14 @@ use crate::xref::XrefTable;
 // Layout de `lua_State` medido por payload (ver docs/arquitetura.md).
 // O precall faz base = func+1 e grava o topo; o `tt` do TValue fica em +0xc.
 // FUNÇÃO é 8 neste build: é o valor que o argv pausado tinha e o que o precall usa para pular o __call.
-pub(crate) const OFF_TOP: u64 = 0x28;
-pub(crate) const OFF_BASE: u64 = 0x20;
+pub(crate) const OFF_TOP: u64 = 0x20;
+pub(crate) const OFF_BASE: u64 = 0x28;
 pub(crate) const OFF_STACK: u64 = 0x30;
-// Fim lógico da pilha (stacksize +0x80 inclui 5 slots extras após stack_last), e
-// contador de chamadas C (u16). Medidos por payload.
-pub(crate) const OFF_STACK_LAST: u64 = 0x08;
+// Fim lógico da pilha (`stack_last = stack + (stacksize-5)*16`) e contador de
+// chamadas C (u16). Medidos por payload: o layout do `lua_State` da Roblox não
+// segue a ordem do Luau público (`ci=+0x08`, `stack_last=+0x10`,
+// `global=+0x18`, `top=+0x20`, `base=+0x28`, `stack=+0x30`, `stacksize=+0x40`).
+pub(crate) const OFF_STACK_LAST: u64 = 0x10;
 pub(crate) const OFF_NCCALLS: u64 = 0x58;
 pub(crate) const OFF_TT: u64 = 0xC;
 pub(crate) const TT_FUNCAO: u32 = 8;
@@ -1260,7 +1262,7 @@ impl Motor {
     /// Estado da VM no momento da falha: ci, savedpc, primeiro opcode e o handler
     /// que a tabela de dispatch aponta para ele.
     fn diagnostico_vm(&self, l: u64, log: &mut Vec<String>) {
-        let ci = self.alvo.u64_em(l + 0x10).unwrap_or(0);
+        let ci = self.alvo.u64_em(l + 0x08).unwrap_or(0);
         let top = self.alvo.u64_em(l + OFF_TOP).unwrap_or(0);
         let base = self.alvo.u64_em(l + OFF_BASE).unwrap_or(0);
         log.push(format!("  vm: ci={ci:#x} base={base:#x} top={top:#x}"));
@@ -1268,7 +1270,7 @@ impl Motor {
             return;
         }
         let pc = self.alvo.u64_em(ci + 0x20).unwrap_or(0);
-        let func = self.alvo.u64_em(ci + 0x8).unwrap_or(0);
+        let func = self.alvo.u64_em(ci + 0x18).unwrap_or(0);
         log.push(format!("  ci: func={func:#x} savedpc={pc:#x}"));
         if pc == 0 {
             return;
