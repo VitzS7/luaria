@@ -164,6 +164,8 @@ fn pular(d: &[u8], p: &mut usize, n: usize) -> Result<(), String> {
 pub struct Proto {
     pub sizecode: usize,
     pub codigo: std::ops::Range<usize>,
+    /// Início do corpo da proto (onde está o header de 4 bytes: maxstacksize, numparams, nups, is_vararg).
+    pub corpo_inicio: usize,
     /// Índices (na mesma ordem de `percorrer`) das protos filhas. O dump grava
     /// o índice global de cada filha, não a posição dentro do `p[]`.
     pub filhos: Vec<usize>,
@@ -182,6 +184,11 @@ pub struct Chunk {
 /// auxiliares (índices de constante) não têm opcode e não podem ser remapeadas.
 pub fn percorrer(bytecode: &[u8]) -> Result<Vec<Proto>, String> {
     Ok(ler(bytecode)?.protos)
+}
+
+/// Versão pública do parser que retorna o Chunk completo (com corpo_inicio).
+pub fn ler_chunk(bytecode: &[u8]) -> Result<Chunk, String> {
+    ler(bytecode)
 }
 
 /// Índice da proto principal (a que `luau_load` empilha). Fica no último
@@ -330,7 +337,7 @@ fn ler(bytecode: &[u8]) -> Result<Chunk, String> {
             p = fim;
         }
         let _ = inicio_proto;
-        saida.push(Proto { sizecode, codigo, filhos });
+        saida.push(Proto { sizecode, codigo, corpo_inicio: inicio_corpo, filhos });
     }
     let principal = varint(bytecode, &mut p)? as usize;
     if principal >= saida.len() {
