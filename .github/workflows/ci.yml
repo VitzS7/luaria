@@ -26,13 +26,13 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      # the Luau REPL is built from the same release as the client's VM (367f9d83 = 735).
+      # the Luau REPL is built from the same release as the client's VM (9d7748a = 0.743).
       # tools/luau.sh only assembles luau-compile and keeps it in ~/.cache, so here
       # we build the REPL straight from the tag.
       - name: Build the Luau REPL
         run: |
           git clone https://github.com/luau-lang/luau.git /tmp/luau
-          git -C /tmp/luau checkout -q 367f9d83
+          git -C /tmp/luau checkout -q 9d7748a4f324213a18cb8283fa2a77c330225fa0
           make -C /tmp/luau config=release luau
       - name: Prelude harness
         run: |

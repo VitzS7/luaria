@@ -294,7 +294,7 @@ mod testes {
 
     #[test]
     fn nao_colide_com_regioes_do_stub() {
-        use crate::engine::{OFF_CAPS_OBJ, OFF_NOME, OFF_PONTE_ANEL, OFF_PONTE_PAGINA, OFF_PROBE, OFF_REGIAO, TAM_PROBE};
+        use crate::engine::{OFF_NOME, OFF_PONTE_ANEL, OFF_PONTE_PAGINA, OFF_PROBE, OFF_REGIAO, TAM_PROBE};
         use crate::hook::{OFF_ARGS, OFF_FLAG};
         // 0x300..0x360: faixa reservada do descritor do parser na página do stub.
         let regioes = [
@@ -302,7 +302,6 @@ mod testes {
             ("DESC", 0x300, 0x60),
             ("NOME", OFF_NOME, 0x80),
             ("FLAG", OFF_FLAG, 0x10),
-            ("CAPS_OBJ", OFF_CAPS_OBJ, 0x8),
             ("REGIAO", OFF_REGIAO, 0x8),
             ("PONTE_PAGINA", OFF_PONTE_PAGINA, 0x8),
             ("PONTE_ANEL", OFF_PONTE_ANEL, 0x8),

@@ -27,10 +27,8 @@ Todas as variáveis lidas pelo código. Nenhuma é obrigatória.
 
 | Variável | Efeito |
 | --- | --- |
-| `LUARIA_DIAG` | Log detalhado: offsets do `Proto`, patch por proto, registradores |
+| `LUARIA_DIAG` | Log detalhado: offsets do `Proto`, codificação de opcodes, registradores |
 | `LUARIA_VERBOSE` | Log extra da sonda de estado |
-| `LUARIA_SEM_PATCH` | Carrega sem reescrever o código (isola o undump) |
-| `LUARIA_SEM_REMAP` | Manda o bytecode canônico e deixa o cliente traduzir |
 | `LUARIA_SEM_EXEC` | Para depois da carga, sem chamar a closure |
 | `LUARIA_SEM_PRELUDE` | Executa sem o prelude |
 | `LUARIA_PROBE` | Para depois da sonda de estado |

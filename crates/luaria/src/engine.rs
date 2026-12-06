@@ -31,25 +31,7 @@ pub(crate) const OFF_NCCALLS: u64 = 0x58;
 pub(crate) const OFF_TT: u64 = 0xC;
 pub(crate) const TT_FUNCAO: u32 = 8;
 
-// Capability neste build (medida por payload, ver docs/arquitetura.md): a VM
-// calcula as caps efetivas do código em execução como
-//   base & [ [proto+0x20] ]
-// onde `base = [[L+0x60]+0xa0]` é o teto do contexto (cheio na thread de
-// CorePackages) e `proto` é o Proto do closure em execução. [proto+0x20] é o
-// PONTEIRO para um objeto de capability, não a máscara: o checker faz
-// `and base, [ret]`, ou seja lê a máscara em [[proto+0x20]].
-//
-// Nosso chunk sai do luau_load com [proto+0x20]=0, então o checker cai no
-// objeto default (restritivo) e o script roda sandboxed. Para elevar,
-// `proto+0x20` tem que APONTAR para um u64 com a máscara cheia — escrever a
-// máscara crua ali faz a VM desreferenciar um ponteiro inválido e derruba o
-// cliente (medido na marra). O objeto da máscara fica num slot estável da página
-// do stub. Caps efetivas = base & cheia = base.
-pub(crate) const OFF_PROTO_CAPS: u64 = 0x20;
-pub(crate) const CAPS_CHEIA: u64 = 0xFFFF_FFFF_FFFF_FFFF;
-// Slot livre na página do stub onde a máscara cheia é gravada (entre RETVAL=0x748
-// e ARGS=0x800).
-pub(crate) const OFF_CAPS_OBJ: u64 = 0x758;
+
 // Endereço do mmap do chunk, gravado na página do stub: um Motor novo no mesmo
 // processo (UI reaberta, reconexão) readota a região em vez de vazar 2 MB por anexo.
 pub(crate) const OFF_REGIAO: u64 = 0x760;
@@ -113,13 +95,22 @@ pub(crate) const FN_CARREGAR: u64 = 0x271_9d32;
 // Tabela de despacho do interpretador: 256 ponteiros para handler, indexada pelo
 // byte de opcode. É preenchida por relocação (o arquivo só tem zeros), então a
 // única leitura confiável é a memória do processo vivo. O índice é embaralhado
-// por build; o conteúdo não.
-pub(crate) const TAB_DESPACHO: u64 = 0x6e8_c3c0;
-const TAM_TAB_DESPACHO: u64 = 256;
+// por build; o conteúdo não. É esta a tabela carregada em `0x36007c1`
+// (`luaV_execute`); em `0x6e8c3c0` existe uma segunda tabela com os mesmos 93
+// índices e handlers alternativos. O mapa de opcodes vem da `T2` (mesma
+// permutação do loader); a tabela serve para conferência e diagnóstico.
+pub(crate) const TAB_DESPACHO: u64 = 0x6e8_cbc0;
+
+// Tabelas de 256 bytes no `.rodata` do payload 3222:
+//   S  = substituição aplicada ao opcode no undump
+//   T2 = permutação interno -> enum público (usada só para medir a instrução)
+// Os offsets são vaddrs; a leitura em runtime é `base + offset`.
+pub(crate) const TAB_S: u64 = 0x74b_09c;
+pub(crate) const TAB_T2: u64 = 0x74b_19c;
 
 /// Tabela de substituição do undump do cliente (payload 3222).
-/// O undump aplica `S[byte]` no byte baixo de CADA palavra de 32 bits da seção
-/// de código (opcode + auxiliares).
+/// O undump aplica `S[byte]` no byte de opcode — o primeiro byte de CADA
+/// instrução, não das palavras auxiliares.
 const S: [u8; 256] = [
     0x34, 0x02, 0x2a, 0x20, 0x0c, 0x66, 0x26, 0xb8,
     0x16, 0x14, 0x3e, 0x88, 0x1a, 0x12, 0x50, 0x5b,
@@ -156,11 +147,9 @@ const S: [u8; 256] = [
 ];
 
 /// Tabela de substituição inversa do undump do cliente (payload 3222).
-/// O undump aplica `S[byte]` no byte baixo de CADA palavra de 32 bits da seção
-/// de código (opcode + auxiliares). Para que auxiliares cheguem corretos na
-/// memória, pre-aplicamos `S_inv[byte]` no byte baixo de cada palavra auxiliar
-/// ANTES de enviar ao luau_load. Os bytes de opcode (já remapeados) passam
-/// direto: o undump os transforma para os índices finais que a VM despacha.
+/// O undump aplica `S[byte]` no byte de opcode de cada instrução. Enviamos
+/// `S_INV[interno]` nesse byte; o undump devolve `interno`, que é o índice que a
+/// VM despacha. As palavras auxiliares não passam por `S` e vão intactas.
 const S_INV: [u8; 256] = [
     0x10, 0xa3, 0x01, 0x95, 0x9c, 0xdb, 0x1a, 0xe8,
     0x74, 0x2f, 0x8e, 0xd5, 0x04, 0xe0, 0x3e, 0xc9,
@@ -196,20 +185,14 @@ const S_INV: [u8; 256] = [
     0x1d, 0x40, 0xd0, 0x26, 0x5a, 0xd3, 0xa1, 0xd9,
 ];
 
-/// Aplica a substituição inversa do undump APENAS no byte de opcode (primeira
-/// palavra de cada instrução). O undump do cliente aplica `S[byte]` no byte
-/// baixo de TODAS as palavras (opcode + auxiliares).
+/// Aplica `S_INV` no byte de opcode (primeira palavra de cada instrução).
 ///
-/// Para opcodes: pré-aplicamos S_inv para que após undump fiquem nos índices
-/// de despacho corretos (VM usa o byte transformado como índice na tabela).
+/// O undump do cliente aplica `S` só nesse byte; as palavras auxiliares não são
+/// tocadas. `remapeado` já tem os opcodes no índice interno (`T2^{-1}` do enum),
+/// então `S_INV[interno]` é exatamente o byte que o arquivo precisa conter.
 ///
-/// Para auxiliares: NÃO pré-aplicamos S_inv (valores de 32 bits seriam
-/// corrompidos se > 255). Em vez disso, restauramos os auxiliares da forma
-/// canônica via patch em memória após o load (em `patchar_codigo`).
-///
-/// `canonico` é o chunk na ordem do enum (opcodes 0..92), usado para iterar
-/// corretamente. `remapeado` é o chunk com opcodes nos índices de despacho do
-/// cliente, que será modificado e retornado.
+/// `canonico` é o chunk na ordem do enum (0..92), usado para saber onde cada
+/// instrução começa e quantas palavras auxiliares pular.
 fn corrigir_opcodes_undump(canonico: &[u8], remapeado: &[u8]) -> Result<Vec<u8>, String> {
     let mut d = remapeado.to_vec();
     let protos = crate::opcodes::percorrer(canonico)?;
@@ -396,23 +379,49 @@ impl Motor {
         self.anel_valido(anel).then_some(anel)
     }
 
-    /// Lê a tabela de despacho viva e monta o mapa de opcodes deste build.
+    /// Monta o mapa de opcodes deste build a partir da `T2` do loader.
     ///
-    /// O interpretador despacha pela tabela indexada pelo opcode; quantos índices existem não muda,
-    /// mas quais estão preenchidos (e em que byte) é embaralhado por build. A
-    /// ordem dos handlers por endereço é a ordem do arquivo `lvmexecute.cpp`,
-    /// então ela é a âncora estável do casamento.
+    /// `T2[interno] = enum público`; invertendo temos `público -> interno`, que
+    /// é o byte que o arquivo/VM usam. A tabela fica no `.rodata` do payload;
+    /// antes de confiar nela conferimos que `S` é a mesma dos nossos offsets e
+    /// que `S_INV` realmente a inverte, senão o payload é outro.
     pub fn mapa_opcodes(&self) -> Result<crate::opcodes::Mapa, ErroMotor> {
-        let mut entradas = Vec::new();
-        for i in 0..TAM_TAB_DESPACHO {
-            let p = self.alvo.base + TAB_DESPACHO + i * 8;
-            let v = self.alvo.u64_em(p).map_err(|e| ErroMotor::Io(e.to_string()))?;
-            if v != 0 {
-                entradas.push((v, i as u8));
+        let base = self.alvo.base;
+        let s = self
+            .alvo
+            .bytes(base + TAB_S, 256)
+            .map_err(|e| ErroMotor::Io(format!("S table: {e}")))?;
+        if s != S {
+            return Err(ErroMotor::Io(
+                "undump S table differs from payload 3222; this build needs new offsets".into(),
+            ));
+        }
+        for (i, &v) in s.iter().enumerate() {
+            if S_INV[v as usize] as usize != i {
+                return Err(ErroMotor::Io(format!(
+                    "S_INV does not invert S at byte {i:#04x}"
+                )));
             }
         }
-        crate::opcodes::Mapa::das_entradas(&entradas)
-            .map_err(|e| ErroMotor::Io(format!("opcode map: {e}")))
+        let t2 = self
+            .alvo
+            .bytes(base + TAB_T2, 256)
+            .map_err(|e| ErroMotor::Io(format!("T2 table: {e}")))?;
+        let mapa = crate::opcodes::Mapa::das_t2(&t2)
+            .map_err(|e| ErroMotor::Io(format!("opcode map: {e}")))?;
+        // Conferência cruzada com a tabela de despacho viva: cada byte mapeado
+        // tem que ter handler. Se não tiver, T2 e despacho não são do mesmo build.
+        for (enum_, &interno) in mapa.por_enum.iter().enumerate() {
+            let p = base + TAB_DESPACHO + interno as u64 * 8;
+            let handler = self.alvo.u64_em(p).map_err(|e| ErroMotor::Io(e.to_string()))?;
+            if handler == 0 {
+                return Err(ErroMotor::Io(format!(
+                    "opcode {} (enum {enum_}) maps to {interno} with no dispatch handler",
+                    crate::opcodes::OPS_ENUM[enum_]
+                )));
+            }
+        }
+        Ok(mapa)
     }
 
     /// Instala o hook (idempotente) e devolve a página de trabalho.
@@ -709,6 +718,22 @@ impl Motor {
         }
     }
 
+    /// Traduz o bytecode canônico (enum público) para o arquivo que o undump
+    /// deste cliente consome, e guarda as duas formas para o pós-load.
+    ///
+    /// Fluxo: `enum -> interno` (mapa da `T2`) e depois `interno -> S_INV[interno]`
+    /// no byte de opcode. O undump reaplica `S`, devolvendo o índice interno que
+    /// a VM despacha. É o mesmo preparo para a sonda e para o script.
+    pub(crate) fn codificar_chunk(&self, canonico: &[u8]) -> Result<Vec<u8>, ErroMotor> {
+        let mapa = self.mapa_opcodes()?;
+        let remapeado = crate::opcodes::remapear(canonico, &mapa)
+            .map_err(|e| ErroMotor::Io(format!("remapeamento: {e}")))?;
+        let arquivo = corrigir_opcodes_undump(canonico, &remapeado).map_err(ErroMotor::Io)?;
+        *self.chunk_canonico.borrow_mut() = canonico.to_vec();
+        *self.chunk_remapeado.borrow_mut() = remapeado;
+        Ok(arquivo)
+    }
+
     /// Embrulha o script (prelude + fronteira de erro), compila e devolve o
     /// bytecode já no mapa de opcodes do cliente.
     ///
@@ -739,65 +764,33 @@ impl Motor {
             Ok("pcall") => format!("return pcall(function()\n{corpo}\nend)\n"),
             _ => embrulhar(&corpo),
         };
-        let mut b = compilar(&fonte).map_err(|e| ErroMotor::Io(format!(
+        let b = compilar(&fonte).map_err(|e| ErroMotor::Io(format!(
             "luau-compile: {e}{}",
             if remoto { " (the code has inlined remote content; line numbers may not match)" } else { "" }
         )))?;
-        // Patch main proto's nupvalues (byte at corpo_inicio + 2) to 0.
-        // The proto header: maxstacksize, numparams, nups, is_vararg (4 bytes).
-        // This avoids creating a closure with uninitialized upvalues.
         if let Ok(chunk) = crate::opcodes::ler_chunk(&b) {
             log.push(format!("chunk: {} protos, principal={}", chunk.protos.len(), chunk.principal));
             for (i, proto) in chunk.protos.iter().enumerate() {
                 log.push(format!("  proto {}: corpo_inicio={} sizecode={} filhos={:?}", i, proto.corpo_inicio, proto.sizecode, proto.filhos));
             }
-            if let Some(main) = chunk.protos.get(chunk.principal) {
-                let nups_offset = main.corpo_inicio + 2;
-                if nups_offset < b.len() {
-                    let old_val = b[nups_offset];
-                    b[nups_offset] = 0;
-                    log.push(format!("patched main proto nups from {old_val} to 0 at offset {nups_offset}"));
+        }
+        // O compilador numera pela ordem do enum; o cliente usa o índice interno
+        // (T2^-1) e o undump ainda aplica S nesse byte. As duas etapas são
+        // incondicionais — o loader remapeia qualquer chunk, de qualquer tamanho.
+        let final_ = self.codificar_chunk(&b)?;
+        if std::env::var("LUARIA_DIAG").is_ok() {
+            if let Ok(chunk) = crate::opcodes::ler_chunk(&b) {
+                if let Some(main) = chunk.protos.get(chunk.principal) {
+                    let pos = main.codigo.start;
+                    log.push(format!(
+                        "opcode 0 at {pos}: enum {:02x} -> interno {:02x} -> arquivo {:02x}",
+                        b.get(pos).copied().unwrap_or(0),
+                        self.chunk_remapeado.borrow().get(pos).copied().unwrap_or(0),
+                        final_.get(pos).copied().unwrap_or(0),
+                    ));
                 }
             }
         }
-        // o bytecode público numera opcode pela ordem do enum; este build
-        // embaralha os valores, então traduz antes de entregar ao loader
-        let mapa = self.mapa_opcodes()?;
-        let remapeado = crate::opcodes::remapear(&b, &mapa)
-            .map_err(|e| ErroMotor::Io(format!("remapeamento: {e}")))?;
-        // LUARIA_SEM_REMAP=1 manda o canônico e deixa o undump do cliente traduzir
-        let final_ = if std::env::var("LUARIA_SEM_REMAP").is_ok() {
-            b.clone()
-        } else if remapeado.len() >= TAM_MIN_VERIFICACAO {
-            // Chunk grande (>= 280 bytes): cliente APLICA S no undump.
-            // Pré-aplicamos S_inv no byte de opcode para compensar.
-            let mut final_ = corrigir_opcodes_undump(&b, &remapeado).map_err(ErroMotor::Io)?;
-            // Patch PREPVARARGS -> NOP: cliente verá 0x34 após aplicar S, então escrevemos S_INV[0x34]
-            if let Ok(chunk) = crate::opcodes::ler_chunk(&final_) {
-                if let Some(main) = chunk.protos.get(chunk.principal) {
-                    let code_start = main.codigo.start;
-                    if code_start < final_.len() {
-                        final_[code_start] = S_INV[0x34];
-                        log.push(format!("patched PREPVARARGS->NOP at offset {code_start}: {:02x} -> {:02x}", 0x73, final_[code_start]));
-                    }
-                }
-            }
-            final_
-        } else {
-            // Chunk pequeno (< 280 bytes): cliente NÃO aplica S no undump.
-            // Enviamos remapeado direto, mas patch PREPVARARGS (0x73) -> NOP (0x34) direto.
-            let mut final_ = remapeado.clone();
-            if let Ok(chunk) = crate::opcodes::ler_chunk(&final_) {
-                if let Some(main) = chunk.protos.get(chunk.principal) {
-                    let code_start = main.codigo.start;
-                    if code_start < final_.len() && final_[code_start] == 0x73 {
-                        final_[code_start] = 0x34; // NOP direto no cliente
-                        log.push(format!("patched PREPVARARGS->NOP (small chunk) at offset {code_start}: 73 -> 34"));
-                    }
-                }
-            }
-            final_
-        };
         if final_.len() > TAM_REGIAO {
             return Err(ErroMotor::Io(format!("bytecode of {} bytes exceeds {} KB", final_.len(), TAM_REGIAO / 1024)));
         }
@@ -805,10 +798,9 @@ impl Motor {
         if let Some(code) = crate::opcodes::code_section(&final_, 0) {
             log.push(format!("final chunk code[..32] = {}", hex(&code[..code.len().min(32)])));
         }
-        *self.chunk_remapeado.borrow_mut() = final_.clone();
-        *self.chunk_canonico.borrow_mut() = b.clone();
-        // Assinatura baseada no remapeado (opcodes já traduzidos para dispatch do cliente)
-        if let Some(code) = crate::opcodes::code_section(&remapeado, 0) {
+        // `codificar_chunk` já gravou `chunk_canonico` e `chunk_remapeado`.
+        // A assinatura é a imagem de memória do proto principal.
+        if let Some(code) = crate::opcodes::code_section(&self.chunk_remapeado.borrow(), 0) {
             *self.assinatura.borrow_mut() = code[..code.len().min(16)].to_vec();
         }
         log.push(format!("luau-compile: {} bytes", final_.len()));
@@ -1098,7 +1090,7 @@ impl Motor {
             let src_addr = self.regiao_dados(&sessao, freio.stub, trap)?;
             self.alvo.escrever(src_addr, chunk).map_err(|e| ErroMotor::Io(e.to_string()))?;
             let (func, assinatura) =
-                self.carregar(&sessao, tid, freio, l, top_antes, nome, src_addr, chunk.len(), trap, log)?;
+                self.carregar(&sessao, tid, l, top_antes, nome, src_addr, chunk.len(), trap, log)?;
             self.chamar_closure(&sessao, tid, l, func, top_antes, &assinatura, nativas, trap, log)
         })().map_err(|e| {
             // Se o erro indica SIGSEGV (status 0xb7f = SIGSEGV + core dump), marca o TID como crashado
@@ -1125,7 +1117,6 @@ impl Motor {
         &self,
         sessao: &Sessao,
         _tid: i32,
-        freio: &Hook,
         l: u64,
         top_antes: u64,
         nome: u64,
@@ -1163,51 +1154,19 @@ impl Motor {
         let f = self.closure_no_topo(l, top_antes, log).ok_or_else(|| {
             ErroMotor::Io("load returned without a closure on top of the stack (tt != 8)".into())
         })?;
-        // Patch: o undump cria closure com nupvalues=3 (do prelude), mas o proto principal
-        // tem nups=0. O PREPVARARGS lê o nupvalues do closure e crasha se não bater.
-        // Zera o nupvalues do closure (offset +5 no header da LClosure).
-        let cl_ptr = self.alvo.u64_em(f).unwrap_or(0);
-        if cl_ptr != 0 && self.alvo.dentro_do_processo(cl_ptr) {
-            let _ = self.alvo.escrever(cl_ptr + 5, &[0u8]);
-            log.push(format!("patched closure nupvalues to 0 at {cl_ptr:#x}+5"));
-        }
-        // O undump do cliente aplica S[byte] no byte baixo de TODAS as palavras.
-        // Pré-aplicamos S_inv nos opcodes (em preparar_chunk), mas os auxiliares
-        // ficam com byte baixo corrompido. Restauramos auxiliares do chunk canônico
-        // e, se pedida, a cápsula de capability (proto+0x20).
+        // O undump do cliente já deixa o Proto consistente: `code` em +0x28,
+        // `sizecode` em +0xa8, `p[]` em +0x48 e `sizep` em +0xa0, com os opcodes
+        // no índice interno. Só conferimos o layout; nenhum byte do Proto é
+        // reescrito depois do load.
         let chunk = self.chunk_remapeado.borrow().clone();
-        let caps_obj = if identidade_pedida() != 0 {
-            let obj = freio.stub + OFF_CAPS_OBJ;
-            self.alvo.escrever(obj, &CAPS_CHEIA.to_le_bytes()).map_err(|e| ErroMotor::Io(e.to_string()))?;
-            log.push(format!("elevation: proto+{OFF_PROTO_CAPS:#x} -> {obj:#x} (full mask)"));
-            Some(obj)
-        } else {
-            None
-        };
-        self.patchar_codigo(f, &chunk, caps_obj, log)?;
-        // Patch: o undump deste payload não atualiza o ponteiro `code` do Proto (Proto+0x28).
-        // O `savedpc` do CallInfo aponta para o código carregado. Atualizamos o Proto.
-        if let Ok(cl_ptr) = self.alvo.u64_em(f) {
-            if let Ok(proto) = self.alvo.u64_em(cl_ptr + 0x18) {
-                // Busca o savedpc no CallInfo para achar o endereço do código
-                // O CI está em L->ci; o savedpc é o PC salvo
-                let ci = self.alvo.u64_em(l + 0x38).unwrap_or(0); // lua_State->ci (offset medido)
-                if ci != 0 {
-                    let savedpc = self.alvo.u64_em(ci + 0x10).unwrap_or(0); // CallInfo->savedpc (offset estimado)
-                    if savedpc != 0 {
-                        let _ = self.alvo.escrever(proto + 0x28, &savedpc.to_le_bytes());
-                        log.push(format!("patched proto.code at {proto:#x}+0x28 = {savedpc:#x}"));
-                    }
-                }
-            }
-        }
+        self.patchar_codigo(f, &chunk, log)?;
         Ok((f, self.assinatura.borrow().clone()))
     }
 
     /// Busca o proto principal na memória do cliente pela assinatura do código.
-    /// Busca o proto principal na memória do cliente pela assinatura do código.
-    /// A assinatura são os primeiros 16 bytes da seção de código do proto principal.
-    /// Varre regiões de memória legíveis/escritíveis (heap) procurando a assinatura.
+    /// A assinatura são os primeiros 16 bytes da seção de código do proto
+    /// principal já no formato de memória (`chunk_remapeado`: opcode interno,
+    /// auxiliares originais). Varre as regiões legíveis do heap.
     fn encontrar_proto_por_assinatura(
         &self,
         canonico: &[u8],
@@ -1217,22 +1176,20 @@ impl Motor {
     ) -> Result<u64, ErroMotor> {
         // Obtém o proto principal (canonico) para validar tamanho e número de filhos
         let p0 = &crate::opcodes::percorrer(canonico).map_err(|e| ErroMotor::Io(e.to_string()))?[principal];
-        // Obtém o código da seção principal no chunk remapeado (mesmos offsets)
-        let code_start = p0.codigo.start;
-        let code_end = p0.codigo.end;
-        let code_bytes = &remapeado[code_start..code_end];
-        // Constrói a assinatura que aparece na memória após o undump:
-        //   - pega os primeiros 16 bytes (4 palavras) do código da seção principal
-        //   - para cada palavra de 4 bytes, troca o byte baixo pelo S[byte]
+        // O undump do cliente aplica S[byte] no byte de opcode (primeiro byte de cada instrução).
+        // A assinatura na memória tem esses bytes transformados por S.
+        let code = remapeado
+            .get(p0.codigo.clone())
+            .ok_or_else(|| ErroMotor::Io("main proto code outside the remapped chunk".into()))?;
         let mut mem_sig = Vec::new();
-        for i in (0..code_bytes.len()).step_by(4) {
-            if i + 3 >= code_bytes.len() { break; }
-            let word = u32::from_le_bytes([code_bytes[i], code_bytes[i+1], code_bytes[i+2], code_bytes[i+3]]);
-            let low = (word & 0xFF) as usize;
-            let new_low = S[low];
-            let new_word = (word & !0xFF) | (new_low as u32);
-            let bytes = new_word.to_le_bytes();
-            mem_sig.extend_from_slice(&bytes);
+        for chunk in code.chunks(4) {
+            if chunk.is_empty() { break; }
+            let mut word_bytes = [0u8; 4];
+            let n = chunk.len().min(4);
+            word_bytes[..n].copy_from_slice(&chunk[..n]);
+            // O undump aplica S no primeiro byte de cada instrução (byte de opcode)
+            word_bytes[0] = S[word_bytes[0] as usize];
+            mem_sig.extend_from_slice(&word_bytes);
             if mem_sig.len() >= 16 {
                 break;
             }
@@ -1304,22 +1261,21 @@ impl Motor {
         Err(ErroMotor::Io("signature not found in process memory".into()))
     }
 
-    /// Reescreve as seções de código de todas as protos da closure.
+    /// Confere o layout do Proto que o undump deixou na closure.
     ///
-    /// Layout medido no undump deste payload: `code` em
-    /// `Proto+0x28`, `codeentry` em `Proto+0x28`, `p[]` em `Proto+0x48`,
-    /// `sizecode` em `+0xa8` e `sizep` em `+0xa0`.
+    /// Layout medido no undump deste payload: `code` em `Proto+0x28`, `p[]` em
+    /// `Proto+0x48`, `sizecode` em `+0xa8` e `sizep` em `+0xa0`. O undump já
+    /// gravou o código no índice interno; nenhum byte é reescrito aqui. Se os
+    /// tamanhos não baterem, o offset da closure/Proto está errado e é melhor
+    /// abortar do que deixar a VM executar memória arbitrária.
     ///
     /// As filhas vêm na ordem do dump e o `p[]` guarda só as filhas diretas; o
     /// índice global de cada uma está no próprio chunk (`Proto::filhos`), então
     /// a descida usa esse índice — usar a posição dentro do `p[]` entregaria o
     /// código de outra proto assim que houvesse mais de uma filha.
-    pub(crate) fn patchar_codigo(&self, f: u64, _chunk: &[u8], caps_obj: Option<u64>, log: &mut Vec<String>) -> Result<(), ErroMotor> {
-        // USA o chunk canônico (ordem do enum) para percorrer protos, pois o
-        // `percorrer` espera opcodes na ordem do enum para calcular tamanhos
-        // de instrução corretamente. O chunk remapeado tem opcodes nos índices
-        // de despacho do cliente e quebraria o parser.
+    pub(crate) fn patchar_codigo(&self, f: u64, _chunk: &[u8], log: &mut Vec<String>) -> Result<(), ErroMotor> {
         let canonico = self.chunk_canonico.borrow().clone();
+        let imagem = self.chunk_remapeado.borrow().clone();
         let protos = crate::opcodes::percorrer(&canonico)
             .map_err(|e| ErroMotor::Io(format!("chunk: {e}")))?;
         let principal = crate::opcodes::proto_principal(&canonico).unwrap_or(0);
@@ -1460,12 +1416,11 @@ impl Motor {
                     "proto {indice} at {proto:#x} outside the process ranges"
                 )));
             }
-            let Some(code) = canonico.get(protos[indice].codigo.clone()).map(|b| b.to_vec()) else { continue };
+            let Some(esperado) = imagem.get(protos[indice].codigo.clone()).map(|b| b.to_vec()) else { continue };
             // Layout medido neste payload (não é o do Luau vanilla): `code` em
             // Proto+0x28, `p[]` em +0x48, `sizep` em +0xa0 e `sizecode` em +0xa8.
-            // Confere os dois tamanhos ANTES de escrever qualquer byte: com
-            // offset errado, um write aponta para memória arbitrária e mata o
-            // cliente.
+            // Confere os dois tamanhos antes de continuar: com offset errado, o
+            // resto da descida leria memória arbitrária.
             let sizecode = self.alvo.u32_em(proto + 0xa8).unwrap_or(0) as usize;
             if sizecode != protos[indice].sizecode {
                 return Err(ErroMotor::Io(format!(
@@ -1481,90 +1436,31 @@ impl Motor {
                 )));
             }
             let p = self.alvo.u64_em(proto + 0x48).unwrap_or(0);
-            // O undump já gravou o código corretamente (opcodes transformados para
-            // os índices de despacho da VM + auxiliares com S_inv pré-aplicado).
-            // Não reescrevemos o array de código — só validamos o layout e,
-            // se pedido, escrevemos o capsule de capability (proto+0x20).
+            // O undump já gravou o código no índice interno. Só lemos para o
+            // diagnóstico; nenhum byte é reescrito depois do load.
             let destino = self.alvo.u64_em(proto + 0x28).unwrap_or(0);
             if !self.alvo.dentro_do_processo(destino) {
                 return Err(ErroMotor::Io(format!(
                     "proto {indice}: code at {destino:#x} outside the process"
                 )));
             }
-            // Validação opcional: lê os primeiros bytes e compara com o esperado
-            // pós-undump (opcodes já transformados, auxiliares ainda com byte baixo
-            // transformado pelo undump — vamos corrigir agora).
             if std::env::var("LUARIA_PROTO_DIAG").is_ok() {
-                if let Ok(mem) = self.alvo.bytes(destino, code.len().min(32)) {
-                    log.push(format!("proto {indice}: memoria_code28_antes={}", hex(&mem)));
-                }
-            }
-
-            // Restaura palavras auxiliares do chunk canônico (valores de 32 bits corretos).
-            // O undump aplicou S[byte] no byte baixo de cada palavra auxiliar; o
-            // chunk canônico tem os valores originais. Escrevemos cada auxiliar.
-            let canon = self.chunk_canonico.borrow().clone();
-            if let Some(cc) = canon.get(protos[indice].codigo.clone()) {
-                let mut i = 0usize;
-                let mut aux_count = 0usize;
-                while i < protos[indice].sizecode {
-                    let pos = i * 4;
-                    if pos + 4 > cc.len() { break; }
-                    let insn = u32::from_le_bytes([cc[pos], cc[pos + 1], cc[pos + 2], cc[pos + 3]]);
-                    let op = (insn & 0xff) as usize;
-                    let Some(nome) = crate::opcodes::OPS_ENUM.get(op) else { break };
-                    let aux = crate::opcodes::palavras_aux(nome);
-                    for j in 1..=aux {
-                        let off = (i + j) * 4;
-                        if off + 4 <= cc.len() {
-                            self.alvo
-                                .escrever(destino + off as u64, &cc[off..off + 4])
-                                .map_err(|e| ErroMotor::Io(e.to_string()))?;
-                            aux_count += 1;
-                        }
+                let n = esperado.len().min(32);
+                match self.alvo.bytes(destino, n) {
+                    Ok(mem) if mem == esperado[..n] => {
+                        log.push(format!("proto {indice}: code[..{n}] matches the remapped chunk"));
                     }
-                    i += 1 + aux;
-                }
-                log.push(format!("proto {indice}: sizecode={} aux_count={}", protos[indice].sizecode, aux_count));
-                if aux_count > 0 {
-                    log.push(format!("proto {indice}: {aux_count} auxiliares restauradas"));
-                }
-            } else {
-                log.push(format!("proto {indice}: canon.get(codigo) returned None"));
-            }
-
-            if std::env::var("LUARIA_PROTO_DIAG").is_ok() {
-                if let Ok(mem) = self.alvo.bytes(destino, code.len().min(32)) {
-                    log.push(format!("proto {indice}: memoria_code28_depois={}", hex(&mem)));
-                }
-            }
-
-            // Se ID=0, zera o ponteiro de capability (proto+0x20) para evitar que
-            // o undump deixe um ponteiro inválido que cause SIGSEGV no checker de caps.
-            if identidade_pedida() == 0 {
-                let caps_ptr = proto + OFF_PROTO_CAPS;
-                if self.alvo.gravavel(caps_ptr) {
-                    self.alvo.escrever(caps_ptr, &0u64.to_le_bytes()).map_err(|e| ErroMotor::Io(e.to_string()))?;
-                    log.push(format!("proto {indice}: capsule zerada (ID=0)"));
+                    Ok(mem) => log.push(format!(
+                        "proto {indice}: code28 DIFFERS: mem={} expected={}",
+                        hex(&mem),
+                        hex(&esperado[..n])
+                    )),
+                    Err(e) => log.push(format!("proto {indice}: code28 unreadable: {e}")),
                 }
             }
 
             feitos[indice] = true;
             total += 1;
-            // O `sizecode` conferir é a prova de que o layout do Proto bate; só
-            // depois dela apontamos o campo de capability (proto+0x20) para o
-            // objeto de máscara cheia. Com o teto do contexto cheio, isso tira o
-            // sandbox do nosso chunk. `proto+0x20` é PONTEIRO, não máscara.
-            if let Some(obj) = caps_obj {
-                let campo = proto + OFF_PROTO_CAPS;
-                if self.alvo.gravavel(campo) {
-                    self.alvo.escrever(campo, &obj.to_le_bytes()).map_err(|e| ErroMotor::Io(e.to_string()))?;
-                } else {
-                    return Err(ErroMotor::Io(format!(
-                        "proto {indice}: capability field at {campo:#x} is not writable (diverging layout?)"
-                    )));
-                }
-            }
             if std::env::var("LUARIA_DIAG").is_ok() {
                 for off in (0x80..0xc0u64).step_by(8) {
                     log.push(format!(
@@ -1684,10 +1580,13 @@ impl Motor {
             let hdr = self.alvo.bytes(cl, 0x20).unwrap_or_default();
             log.push(format!("closure hdr: {}", hex(&hdr)));
             if proto != 0 {
-                let code = self.alvo.u64_em(proto + 0x38).unwrap_or(0);
-                log.push(format!("proto.code={code:#x} stacksize={} isC={}",
+                let code = self.alvo.u64_em(proto + 0x28).unwrap_or(0);
+                log.push(format!(
+                    "proto.code={code:#x} isC={} nups={} stacksize={}",
+                    self.alvo.bytes(cl + 3, 1).map(|b| b[0]).unwrap_or(0xff),
+                    self.alvo.bytes(cl + 4, 1).map(|b| b[0]).unwrap_or(0xff),
                     self.alvo.bytes(cl + 5, 1).map(|b| b[0]).unwrap_or(0xff),
-                    self.alvo.bytes(cl + 6, 1).map(|b| b[0]).unwrap_or(0xff)));
+                ));
                 if code != 0 {
                     let ins = self.alvo.bytes(code, 32).unwrap_or_default();
                     log.push(format!("code[0..32]: {}", hex(&ins)));
@@ -1911,24 +1810,14 @@ impl Motor {
     /// Detecta automaticamente: lê tt em +0xc; se for 8, é TValue e lê value em +0x0.
     /// Caso contrário, assume que `ptr` já é o ponteiro da closure.
     /// Layout da LClosure neste payload (medido): GCHeader(16) + Proto* em +0x18 + upvalues...
-    fn proto_da_closure(&self, ptr: u64) -> Result<u64, String> {
-        // Tenta ler como TValue: tt em +0xc
-        let tt = self.alvo.u32_em(ptr + OFF_TT).unwrap_or(0);
-        let closure_ptr = if tt == TT_FUNCAO {
-            // É TValue: lê ponteiro da closure no value (+0x0)
-            self.alvo.u64_em(ptr).map_err(|e| e.to_string())?
-        } else {
-            // Assume que já é ponteiro da closure
-            ptr
-        };
-        // Debug: lê header da closure para diagnóstico
-        let hdr = self.alvo.bytes(closure_ptr, 32).unwrap_or_default();
-        // Neste build o ponteiro do Proto está em closure + 0x18 (medido empiricamente).
-        let proto_off = 0x18u64;
-        let proto = self.alvo.u64_em(closure_ptr + proto_off).map_err(|e| e.to_string())?;
+    /// Proto de uma `LClosure`. Layout do 743: header de 3 bytes + flags,
+    /// `gclist` em +0x08, `env` em +0x10 e `Proto*` em +0x18.
+    fn proto_da_closure(&self, closure: u64) -> Result<u64, String> {
+        let proto = self.alvo.u64_em(closure + 0x18).map_err(|e| e.to_string())?;
         if !self.alvo.dentro_do_processo(proto) {
+            let hdr = self.alvo.bytes(closure, 32).unwrap_or_default();
             return Err(format!(
-                "proto at {proto:#x} outside process (input={ptr:#x} closure={closure_ptr:#x} hdr={} off={proto_off:#x})",
+                "proto at {proto:#x} outside process (closure={closure:#x} hdr={})",
                 hex(&hdr)
             ));
         }
@@ -2048,9 +1937,9 @@ fn embrulhar(corpo: &str) -> String {
 ///
 /// O binário vem de `LUARIA_LUAU_COMPILE`, de `~/.cache/luaria/luau-compile`, de
 /// `tools/luau-compile` ou do PATH — nesta ordem. Precisa ser da **mesma release
-/// do Luau** que a VM do cliente (release/735): o enum de opcodes muda entre
-/// releases e só o mapa por nome sobrevive, então o compilador tem que falar a
-/// mesma língua. `tools/luau.sh` monta esse binário.
+/// do Luau** que a VM do cliente (0.743): os opcodes são traduzidos pelo índice
+/// do enum, então o compilador tem que falar a mesma língua. `tools/luau.sh`
+/// monta esse binário.
 pub fn compilar(fonte: &str) -> Result<Vec<u8>, String> {
     let exe = match std::env::var("LUARIA_LUAU_COMPILE") {
         Ok(p) => PathBuf::from(p),
@@ -2137,10 +2026,9 @@ mod testes {
     }
 
     #[test]
-    fn slot_de_caps_livre_no_stub() {
+    fn slots_do_stub_nao_se_sobrepoem() {
         use crate::hook::{OFF_ARGS, OFF_RETVAL};
-        assert!(OFF_CAPS_OBJ >= OFF_RETVAL + 8 && OFF_CAPS_OBJ + 8 <= OFF_ARGS);
-        assert!(OFF_REGIAO >= OFF_CAPS_OBJ + 8 && OFF_REGIAO + 8 <= OFF_ARGS);
+        assert!(OFF_REGIAO >= OFF_RETVAL + 8 && OFF_REGIAO + 8 <= OFF_ARGS);
         assert!(OFF_PONTE_PAGINA >= OFF_REGIAO + 8 && OFF_PONTE_ANEL + 8 <= OFF_NOME);
     }
 

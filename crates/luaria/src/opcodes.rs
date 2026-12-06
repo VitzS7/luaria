@@ -1,14 +1,21 @@
 //! Remapeamento de opcodes do bytecode.
 //!
 //! O compilador público do Luau numera os opcodes pela ordem do enum
-//! `LuauOpcode`; a VM do cliente embaralha esses valores por build (a tabela de
-//! despacho do interpretador tem 256 ponteiros, só 93 preenchidos, em posições
-//! aleatórias). O que não muda entre builds é a **ordem física dos handlers** em
-//! `lvmexecute.cpp`: ela segue a ordem das cláusulas `VM_CASE` no arquivo.
+//! `LuauOpcode`; a VM do cliente embaralha esses valores por build. O `loadsafe`
+//! do cliente guarda duas tabelas de 256 bytes no `.rodata`:
 //!
-//! Então o mapa sai da própria tabela viva: ordena-se os 93 ponteiros não nulos
-//! por endereço e casa-se com `OPS_ARQUIVO`; cada nome vira o byte que o cliente
-//! espera. A tradução do bytecode usa `OPS_ENUM` (ordem que o compilador grava).
+//! - `S`: substituição aplicada ao byte de opcode de cada instrução durante o
+//!   undump (`arquivo = S_INV[interno]`);
+//! - `T2`: permutação `interno -> enum público`, usada pelo loader para medir o
+//!   tamanho da instrução com `getOpLength`.
+//!
+//! Como `T2` é uma permutação, o mapa `público -> interno` é exatamente a sua
+//! inversa. É esse mapa que `remapear` grava no byte de opcode; a inversa de `S`
+//! entra depois, em `corrigir_opcodes_undump`, para o undump desfazer.
+//!
+//! A ordem física dos handlers **não** é uma âncora confiável: ordenar os 93
+//! ponteiros da tabela de despacho e casar com `OPS_ARQUIVO` erra 74 dos 93
+//! opcodes neste payload. `OPS_ARQUIVO` fica só como referência histórica/teste.
 
 /// Ordem das cláusulas `VM_CASE` em `VM/src/lvmexecute.cpp` (Luau release/743).
 pub const OPS_ARQUIVO: [&str; 93] = [
@@ -67,28 +74,29 @@ pub struct Mapa {
 }
 
 impl Mapa {
-    /// Recebe os pares `(endereço do handler, byte do opcode)` lidos da tabela de
-    /// despacho viva e casa a ordem dos endereços com a ordem do arquivo.
-    pub fn das_entradas(entradas: &[(u64, u8)]) -> Result<Mapa, String> {
-        if entradas.len() != OPS_ARQUIVO.len() {
-            return Err(format!(
-                "dispatch table has {} valid entries, expected {}",
-                entradas.len(),
-                OPS_ARQUIVO.len()
-            ));
+    /// Monta o mapa a partir da tabela `T2` do cliente (`interno -> enum`).
+    ///
+    /// `t2[i]` é o opcode público que o loader usa ao medir a instrução de byte
+    /// interno `i`; logo `por_enum[p] = T2^{-1}[p]` é o byte interno que a VM
+    /// espera para o opcode público `p`. A tabela tem que ser uma permutação de
+    /// 0..=255, senão o endereço lido não é a `T2` deste payload.
+    pub fn das_t2(t2: &[u8]) -> Result<Mapa, String> {
+        if t2.len() != 256 {
+            return Err(format!("T2 has {} bytes, expected 256", t2.len()));
         }
-        let mut ord = entradas.to_vec();
-        ord.sort_unstable();
-        let mut por_nome = std::collections::HashMap::new();
-        for (i, (_, byte)) in ord.iter().enumerate() {
-            por_nome.insert(OPS_ARQUIVO[i], *byte);
+        let mut visto = [false; 256];
+        for &p in t2 {
+            if visto[p as usize] {
+                return Err(format!("T2 is not a permutation (duplicate {p:#04x})"));
+            }
+            visto[p as usize] = true;
+        }
+        let mut inversa = [0u8; 256];
+        for (interno, &publico) in t2.iter().enumerate() {
+            inversa[publico as usize] = interno as u8;
         }
         let mut por_enum = [0u8; 93];
-        for (i, nome) in OPS_ENUM.iter().enumerate() {
-            por_enum[i] = *por_nome
-                .get(nome)
-                .ok_or_else(|| format!("handler for {nome} is not in the table"))?;
-        }
+        por_enum.copy_from_slice(&inversa[..OPS_ENUM.len()]);
         Ok(Mapa { por_enum })
     }
 
