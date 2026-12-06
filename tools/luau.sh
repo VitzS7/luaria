@@ -1,14 +1,14 @@
 #!/usr/bin/env bash
 # Monta o luau-compile da MESMA release do Luau que a VM do cliente usa
-# (release/735). Guarda o binário fora do repo, em ~/.cache/luaria/.
+# (0.743). Guarda o binário fora do repo, em ~/.cache/luaria/.
 #
 # Por que a release fixa: o bytecode carrega o opcode na ordem do enum
-# `LuauOpcode`, e o enum muda entre releases (a master removeu LOP_LOADKX e
-# acrescentou LOP_CONSTRUCT/FINCONSTRUCT). O mapa do motor é por nome de
-# opcode, então o compilador tem que falar a mesma release da VM.
+# `LuauOpcode`, e o enum muda entre releases (a 735 não tem
+# LOP_CONSTRUCT/FINCONSTRUCT). O mapa do motor usa o índice do enum, então o
+# compilador tem que falar a mesma release da VM.
 set -euo pipefail
 
-VERSAO="${LUAU_TAG:-367f9d83}"
+VERSAO="${LUAU_TAG:-9d7748a4f324213a18cb8283fa2a77c330225fa0}"
 DEST="${1:-$HOME/.cache/luaria}"
 FONTE="${LUAU_FONTE:-$HOME/.cache/luaria/luau-src}"
 

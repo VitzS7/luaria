@@ -41,9 +41,8 @@ impl Motor {
     ) -> Result<Option<u64>, ErroMotor> {
         let stack_antes = self.alvo.u64_em(l + OFF_STACK).unwrap_or(0);
         let cru = compilar(FONTE_SONDA).map_err(|e| ErroMotor::Io(format!("sonda: {e}")))?;
-        let mapa = self.mapa_opcodes()?;
-        let b = crate::opcodes::remapear(&cru, &mapa)
-            .map_err(|e| ErroMotor::Io(format!("sonda remap: {e}")))?;
+        // Mesmo preparo do script: enum -> interno (T2^-1) -> S_INV no opcode.
+        let b = self.codificar_chunk(&cru)?;
         if b.len() > TAM_PROBE {
             return Err(ErroMotor::Io(format!("probe of {} bytes does not fit in the page", b.len())));
         }
@@ -59,8 +58,8 @@ impl Motor {
             self.restaurar_topo(l, top_antes, stack_antes, log);
             return Ok(None);
         }
-        // sem o patch o undump deixa o código permutado e o despacho cai em rip=0
-        let patch = self.patchar_codigo(func, &b, None, log);
+        // confere o layout do Proto que o undump deixou (nada é reescrito)
+        let patch = self.patchar_codigo(func, &b, log);
         if let Err(e) = patch {
             log.push(format!("probe: patch failed: {e}"));
             self.restaurar_topo(l, top_antes, stack_antes, log);

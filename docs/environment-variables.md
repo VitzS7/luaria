@@ -27,10 +27,8 @@ Every variable the code reads. None is required.
 
 | Variable | Effect |
 | --- | --- |
-| `LUARIA_DIAG` | Verbose log: `Proto` offsets, per-proto patching, registers |
+| `LUARIA_DIAG` | Verbose log: `Proto` offsets, opcode encoding, registers |
 | `LUARIA_VERBOSE` | Extra log from the state probe |
-| `LUARIA_SEM_PATCH` | Loads without rewriting the code (isolates the undump) |
-| `LUARIA_SEM_REMAP` | Sends the canonical bytecode and lets the client translate it |
 | `LUARIA_SEM_EXEC` | Stops after loading, without calling the closure |
 | `LUARIA_SEM_PRELUDE` | Runs without the prelude |
 | `LUARIA_PROBE` | Stops after the state probe |

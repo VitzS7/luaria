@@ -1,17 +1,24 @@
 //! Remapeamento de opcodes do bytecode.
 //!
 //! O compilador público do Luau numera os opcodes pela ordem do enum
-//! `LuauOpcode`; a VM do cliente embaralha esses valores por build (a tabela de
-//! despacho do interpretador tem 256 ponteiros, só 91 preenchidos, em posições
-//! aleatórias). O que não muda entre builds é a **ordem física dos handlers** em
-//! `lvmexecute.cpp`: ela segue a ordem das cláusulas `VM_CASE` no arquivo.
+//! `LuauOpcode`; a VM do cliente embaralha esses valores por build. O `loadsafe`
+//! do cliente guarda duas tabelas de 256 bytes no `.rodata`:
 //!
-//! Então o mapa sai da própria tabela viva: ordena-se os 91 ponteiros não nulos
-//! por endereço e casa-se com `OPS_ARQUIVO`; cada nome vira o byte que o cliente
-//! espera. A tradução do bytecode usa `OPS_ENUM` (ordem que o compilador grava).
+//! - `S`: substituição aplicada ao byte de opcode de cada instrução durante o
+//!   undump (`arquivo = S_INV[interno]`);
+//! - `T2`: permutação `interno -> enum público`, usada pelo loader para medir o
+//!   tamanho da instrução com `getOpLength`.
+//!
+//! Como `T2` é uma permutação, o mapa `público -> interno` é exatamente a sua
+//! inversa. É esse mapa que `remapear` grava no byte de opcode; a inversa de `S`
+//! entra depois, em `corrigir_opcodes_undump`, para o undump desfazer.
+//!
+//! A ordem física dos handlers **não** é uma âncora confiável: ordenar os 93
+//! ponteiros da tabela de despacho e casar com `OPS_ARQUIVO` erra 74 dos 93
+//! opcodes neste payload. `OPS_ARQUIVO` fica só como referência histórica/teste.
 
-/// Ordem das cláusulas `VM_CASE` em `VM/src/lvmexecute.cpp` (Luau release/735).
-pub const OPS_ARQUIVO: [&str; 91] = [
+/// Ordem das cláusulas `VM_CASE` em `VM/src/lvmexecute.cpp` (Luau release/743).
+pub const OPS_ARQUIVO: [&str; 93] = [
     "NOP", "LOADNIL", "LOADB", "LOADN", "LOADK", "MOVE", "GETGLOBAL", "SETGLOBAL",
     "GETUPVAL", "SETUPVAL", "CLOSEUPVALS", "GETIMPORT", "GETTABLEKS", "SETTABLEKS",
     "GETTABLE", "SETTABLE", "GETTABLEN", "SETTABLEN", "NEWCLOSURE", "NAMECALL",
@@ -25,12 +32,12 @@ pub const OPS_ARQUIVO: [&str; 91] = [
     "COVERAGE", "CAPTURE", "SUBRK", "DIVRK", "FASTCALL1", "FASTCALL2", "FASTCALL2K",
     "FASTCALL3", "BREAK", "JUMPXEQKNIL", "JUMPXEQKB", "JUMPXEQKN", "JUMPXEQKS",
     "GETUDATAKS", "SETUDATAKS", "NAMECALLUDATA", "NEWCLASSMEMBER", "CMPPROTO",
-    "FASTPCALL", "NEWCLASS",
+    "FASTPCALL", "NEWCLASS", "CONSTRUCT", "FINCONSTRUCT",
 ];
 
 /// Ordem do enum `LuauOpcode` na mesma release — é o byte que `luau-compile`
 /// grava em `insn & 0xff`.
-pub const OPS_ENUM: [&str; 91] = [
+pub const OPS_ENUM: [&str; 93] = [
     "NOP", "BREAK", "LOADNIL", "LOADB", "LOADN", "LOADK", "MOVE", "GETGLOBAL",
     "SETGLOBAL", "GETUPVAL", "SETUPVAL", "CLOSEUPVALS", "GETIMPORT", "GETTABLE",
     "SETTABLE", "GETTABLEKS", "SETTABLEKS", "GETTABLEN", "SETTABLEN", "NEWCLOSURE",
@@ -44,57 +51,59 @@ pub const OPS_ENUM: [&str; 91] = [
     "CAPTURE", "SUBRK", "DIVRK", "FASTCALL1", "FASTCALL2", "FASTCALL2K", "FORGPREP",
     "JUMPXEQKNIL", "JUMPXEQKB", "JUMPXEQKN", "JUMPXEQKS", "IDIV", "IDIVK",
     "GETUDATAKS", "SETUDATAKS", "NAMECALLUDATA", "NEWCLASSMEMBER", "CALLFB",
-    "CMPPROTO", "FASTPCALL", "NEWCLASS",
+    "CMPPROTO", "FASTPCALL", "NEWCLASS", "CONSTRUCT", "FINCONSTRUCT",
 ];
 
 /// Palavras que a instrução ocupa além da própria (`getOpLength`).
-fn palavras_aux(nome: &str) -> usize {
+pub(crate) fn palavras_aux(nome: &str) -> usize {
     match nome {
         "GETGLOBAL" | "SETGLOBAL" | "GETIMPORT" | "GETTABLEKS" | "SETTABLEKS"
         | "NAMECALL" | "JUMPIFEQ" | "JUMPIFLE" | "JUMPIFLT" | "JUMPIFNOTEQ"
         | "JUMPIFNOTLE" | "JUMPIFNOTLT" | "NEWTABLE" | "SETLIST" | "FORGLOOP"
         | "LOADKX" | "FASTCALL2" | "FASTCALL2K" | "FASTCALL3" | "JUMPXEQKNIL"
         | "JUMPXEQKB" | "JUMPXEQKN" | "JUMPXEQKS" | "GETUDATAKS" | "SETUDATAKS"
-        | "NAMECALLUDATA" | "NEWCLASSMEMBER" | "CALLFB" | "CMPPROTO" | "NEWCLASS" => 1,
+        | "NAMECALLUDATA" | "NEWCLASSMEMBER" | "CALLFB" | "CMPPROTO" | "NEWCLASS"
+        | "CONSTRUCT" => 1,
         _ => 0,
     }
 }
 
 /// Tradução `opcode do compilador -> opcode do cliente`.
 pub struct Mapa {
-    pub por_enum: [u8; 91],
+    pub por_enum: [u8; 93],
 }
 
 impl Mapa {
-    /// Recebe os pares `(endereço do handler, byte do opcode)` lidos da tabela de
-    /// despacho viva e casa a ordem dos endereços com a ordem do arquivo.
-    pub fn das_entradas(entradas: &[(u64, u8)]) -> Result<Mapa, String> {
-        if entradas.len() != OPS_ARQUIVO.len() {
-            return Err(format!(
-                "dispatch table has {} valid entries, expected {}",
-                entradas.len(),
-                OPS_ARQUIVO.len()
-            ));
+    /// Monta o mapa a partir da tabela `T2` do cliente (`interno -> enum`).
+    ///
+    /// `t2[i]` é o opcode público que o loader usa ao medir a instrução de byte
+    /// interno `i`; logo `por_enum[p] = T2^{-1}[p]` é o byte interno que a VM
+    /// espera para o opcode público `p`. A tabela tem que ser uma permutação de
+    /// 0..=255, senão o endereço lido não é a `T2` deste payload.
+    pub fn das_t2(t2: &[u8]) -> Result<Mapa, String> {
+        if t2.len() != 256 {
+            return Err(format!("T2 has {} bytes, expected 256", t2.len()));
         }
-        let mut ord = entradas.to_vec();
-        ord.sort_unstable();
-        let mut por_nome = std::collections::HashMap::new();
-        for (i, (_, byte)) in ord.iter().enumerate() {
-            por_nome.insert(OPS_ARQUIVO[i], *byte);
+        let mut visto = [false; 256];
+        for &p in t2 {
+            if visto[p as usize] {
+                return Err(format!("T2 is not a permutation (duplicate {p:#04x})"));
+            }
+            visto[p as usize] = true;
         }
-        let mut por_enum = [0u8; 91];
-        for (i, nome) in OPS_ENUM.iter().enumerate() {
-            por_enum[i] = *por_nome
-                .get(nome)
-                .ok_or_else(|| format!("handler for {nome} is not in the table"))?;
+        let mut inversa = [0u8; 256];
+        for (interno, &publico) in t2.iter().enumerate() {
+            inversa[publico as usize] = interno as u8;
         }
+        let mut por_enum = [0u8; 93];
+        por_enum.copy_from_slice(&inversa[..OPS_ENUM.len()]);
         Ok(Mapa { por_enum })
     }
 
     /// Reconstrói o mapa a partir da saída de `luaria-cli opcodes`
     /// (linhas "idx NOME -> 0xXX").
     pub fn do_texto(txt: &str) -> Result<Mapa, String> {
-        let mut por_enum = [0u8; 91];
+        let mut por_enum = [0u8; 93];
         let mut vistos = 0;
         for linha in txt.lines() {
             let mut campos = linha.split_whitespace();
@@ -111,7 +120,7 @@ impl Mapa {
             por_enum[i] = u8::from_str_radix(v, 16).map_err(|_| format!("invalid value: {valor}"))?;
             vistos += 1;
         }
-        if vistos != 91 {
+        if vistos != 93 {
             return Err(format!("incomplete map: {vistos} rows"));
         }
         Ok(Mapa { por_enum })
@@ -163,6 +172,8 @@ fn pular(d: &[u8], p: &mut usize, n: usize) -> Result<(), String> {
 pub struct Proto {
     pub sizecode: usize,
     pub codigo: std::ops::Range<usize>,
+    /// Início do corpo da proto (onde está o header de 4 bytes: maxstacksize, numparams, nups, is_vararg).
+    pub corpo_inicio: usize,
     /// Índices (na mesma ordem de `percorrer`) das protos filhas. O dump grava
     /// o índice global de cada filha, não a posição dentro do `p[]`.
     pub filhos: Vec<usize>,
@@ -176,11 +187,16 @@ pub struct Chunk {
 
 /// Percorre o chunk inteiro e devolve as protos, na ordem em que aparecem.
 ///
-/// Espelha o leitor de `VM/src/lvmload.cpp` (versões 3..14) porque só assim dá
-/// para saber onde cada array de instruções começa — as palavras auxiliares
-/// (índices de constante) não têm opcode e não podem ser remapeadas.
+/// Espelha o leitor de `VM/src/lvmload.cpp` (versões 3..14 e 100) porque só
+/// assim dá para saber onde cada array de instruções começa — as palavras
+/// auxiliares (índices de constante) não têm opcode e não podem ser remapeadas.
 pub fn percorrer(bytecode: &[u8]) -> Result<Vec<Proto>, String> {
     Ok(ler(bytecode)?.protos)
+}
+
+/// Versão pública do parser que retorna o Chunk completo (com corpo_inicio).
+pub fn ler_chunk(bytecode: &[u8]) -> Result<Chunk, String> {
+    ler(bytecode)
 }
 
 /// Índice da proto principal (a que `luau_load` empilha). Fica no último
@@ -192,8 +208,13 @@ pub fn proto_principal(bytecode: &[u8]) -> Result<usize, String> {
 fn ler(bytecode: &[u8]) -> Result<Chunk, String> {
     let mut p = 0usize;
     let versao = u8_em(bytecode, &mut p)?;
-    if !(3..=14).contains(&versao) {
-        return Err(format!("bytecode version {versao} outside the supported range (3..14)"));
+    // 100 = LBC_VERSION_CLASSES (Luau com classes: NEWCLASS/CONSTRUCT/
+    // FINCONSTRUCT). É o formato que o payload 3222 exige; por fora ele segue o
+    // layout de 12+ (tamanho de proto, feedback, custo).
+    if !(3..=14).contains(&versao) && versao != 100 {
+        return Err(format!(
+            "bytecode version {versao} outside the supported range (3..14, 100)"
+        ));
     }
     let tipos = if versao >= 4 { u8_em(bytecode, &mut p)? } else { 0 };
     let n_strings = varint(bytecode, &mut p)?;
@@ -300,8 +321,12 @@ fn ler(bytecode: &[u8]) -> Result<Chunk, String> {
         if versao >= 11 {
             let n_fb = varint(bytecode, &mut p)?;
             for _ in 0..n_fb {
-                pular(bytecode, &mut p, 1)?; // LFT_CALLTARGET
-                varint(bytecode, &mut p)?;   // pc
+                let tipo_slot = u8_em(bytecode, &mut p)?;
+                match tipo_slot {
+                    0 => { varint(bytecode, &mut p)?; } // LFT_CALLTARGET: pc
+                    1 => { varint(bytecode, &mut p)?; } // LFT_CONSTRUCT: shape
+                    outro => return Err(format!("unknown feedback slot type {outro}")),
+                }
             }
         }
         if versao >= 12 {
@@ -320,7 +345,7 @@ fn ler(bytecode: &[u8]) -> Result<Chunk, String> {
             p = fim;
         }
         let _ = inicio_proto;
-        saida.push(Proto { sizecode, codigo, filhos });
+        saida.push(Proto { sizecode, codigo, corpo_inicio: inicio_corpo, filhos });
     }
     let principal = varint(bytecode, &mut p)? as usize;
     if principal >= saida.len() {
@@ -363,17 +388,20 @@ mod testes {
     use super::*;
 
     #[test]
-    fn listas_tem_91() {
-        assert_eq!(OPS_ARQUIVO.len(), 91);
-        assert_eq!(OPS_ENUM.len(), 91);
+    fn listas_tem_o_mesmo_conjunto() {
+        // Cliente (payload 3222) e compilador são ambos Luau 0.743: 93 opcodes.
+        assert_eq!(OPS_ARQUIVO.len(), 93);
+        assert_eq!(OPS_ENUM.len(), 93);
+        let a: std::collections::HashSet<&str> = OPS_ARQUIVO.iter().copied().collect();
+        let b: std::collections::HashSet<&str> = OPS_ENUM.iter().copied().collect();
+        assert_eq!(a, b);
     }
 
     #[test]
-    fn mesmos_nomes_nas_duas_listas() {
-        let mut a: Vec<&str> = OPS_ARQUIVO.to_vec();
-        let mut b: Vec<&str> = OPS_ENUM.to_vec();
-        a.sort_unstable();
-        b.sort_unstable();
-        assert_eq!(a, b);
+    fn nomes_do_compilador_estao_no_cliente() {
+        let a: std::collections::HashSet<&str> = OPS_ARQUIVO.iter().copied().collect();
+        for nome in OPS_ENUM {
+            assert!(a.contains(nome), "o cliente não tem o handler {nome}");
+        }
     }
 }

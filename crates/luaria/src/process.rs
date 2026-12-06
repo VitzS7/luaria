@@ -277,6 +277,11 @@ impl Alvo {
         Ok(())
     }
 
+    /// Retorna uma referência aos mapas de memória atuais (snapshot do último `atualizar_faixas`).
+    pub fn faixas(&self) -> &[Faixa] {
+        &self.faixas
+    }
+
     pub fn ler(&self, addr: u64, buf: &mut [u8]) -> io::Result<()> {
         let local = Iovec { base: buf.as_mut_ptr(), len: buf.len() };
         let remoto = Iovec { base: addr as *mut u8, len: buf.len() };
@@ -309,6 +314,12 @@ impl Alvo {
         let mut b = [0u8; 4];
         self.ler(addr, &mut b)?;
         Ok(u32::from_le_bytes(b))
+    }
+
+    pub fn u8_em(&self, addr: u64) -> io::Result<u8> {
+        let mut b = [0u8; 1];
+        self.ler(addr, &mut b)?;
+        Ok(b[0])
     }
 
     pub fn bytes(&self, addr: u64, n: usize) -> io::Result<Vec<u8>> {
